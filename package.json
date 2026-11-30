@@ -85,7 +85,7 @@
   },
   "dependencies": {
     "@electron-toolkit/utils": "^4.0.0",
-    "@logdna/tail-file": "^5.0.2",
+    "@logdna/tail-file": "^5.0.3",
     "@vueuse/core": "^15.1.0",
     "axios": "^1.21.1",
     "class-variance-authority": "^0.7.1",
