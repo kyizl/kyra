@@ -148,7 +148,7 @@ onMounted(loadSettings);
               ? 'An API key is saved securely. Saving a replacement enables direct requests.'
               : 'Save a key to enable direct requests. Until then, traffic uses the middleware proxy.'
           }}
-          Your key is encrypted before it is saved on this device.
+          Your key is stored using your system's secure credential storage.
         </p>
         <div class="flex flex-wrap gap-2">
           <Button

@@ -1,4 +1,3 @@
-use crate::local_secret;
 use reqwest::header::{HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -18,12 +17,6 @@ struct TrafficConfig {
     mode: TrafficMode,
     #[serde(default, rename = "hasApiKey")]
     has_api_key: bool,
-    #[serde(
-        default,
-        rename = "encryptedApiKey",
-        skip_serializing_if = "Option::is_none"
-    )]
-    encrypted_api_key: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -47,10 +40,7 @@ fn entry() -> Result<keyring::Entry, String> {
     })
 }
 
-fn api_key(directory: &Path, config: &TrafficConfig) -> Result<Option<String>, String> {
-    if let Some(encrypted) = &config.encrypted_api_key {
-        return local_secret::decrypt(directory, encrypted).map(Some);
-    }
+fn api_key() -> Result<Option<String>, String> {
     match entry()?.get_password() {
         Ok(key) => Ok(Some(key)),
         Err(keyring::Error::NoEntry) => Ok(None),
@@ -109,7 +99,7 @@ impl TrafficState {
             .map_err(|error| error.to_string())?;
         let config = load(&directory)?;
         let key = if config.mode == TrafficMode::Direct {
-            api_key(&directory, &config)?
+            api_key()?
         } else {
             None
         };
@@ -154,7 +144,7 @@ pub fn traffic_set_mode(
         .app_data_dir()
         .map_err(|error| error.to_string())?;
     let mut config = load(&directory)?;
-    if mode == TrafficMode::Direct && api_key(&directory, &config)?.is_none() {
+    if mode == TrafficMode::Direct && api_key()?.is_none() {
         return Err("Save an API key in Settings → Traffic first.".to_owned());
     }
     config.mode = mode;
@@ -174,22 +164,12 @@ fn save_api_key(
     if key.is_empty() || !key.bytes().all(|byte| (0x21..=0x7e).contains(&byte)) {
         return Err("Enter a valid API key without spaces or control characters.".to_owned());
     }
-    let current = load(directory)?;
-    let encrypted_api_key = if current.encrypted_api_key.is_some() {
-        Some(local_secret::encrypt(directory, key)?)
-    } else {
-        match store_system_key(key) {
-            Ok(()) => None,
-            Err(error) if current.has_api_key => return Err(error),
-            Err(_) => Some(local_secret::encrypt(directory, key)?),
-        }
-    };
+    store_system_key(key)?;
     persist(
         directory,
         &TrafficConfig {
             mode: TrafficMode::Direct,
             has_api_key: true,
-            encrypted_api_key,
         },
     )?;
     Ok(TrafficStatus {
@@ -203,7 +183,7 @@ fn remove_api_key(
     remove_system_key: impl FnOnce() -> Result<(), String>,
 ) -> Result<TrafficStatus, String> {
     let config = load(directory)?;
-    if config.encrypted_api_key.is_none() && config.has_api_key {
+    if config.has_api_key {
         remove_system_key()?;
     }
     persist(directory, &TrafficConfig::default())?;
@@ -273,7 +253,6 @@ mod tests {
             &TrafficConfig {
                 mode: TrafficMode::Direct,
                 has_api_key: true,
-                encrypted_api_key: None,
             },
         )
         .unwrap();
@@ -288,40 +267,31 @@ mod tests {
     }
 
     #[test]
-    fn saves_reloads_replaces_and_removes_keys_without_a_system_keyring() {
+    fn saves_replaces_and_removes_keys_through_system_storage() {
         let directory = tempfile::tempdir().unwrap();
-        let status = save_api_key(directory.path(), "  local-test-secret  ", |_| {
-            Err("No system keyring".to_owned())
+        let mut stored_key = None;
+        let status = save_api_key(directory.path(), "  local-test-secret  ", |key| {
+            stored_key = Some(key.to_owned());
+            Ok(())
         })
         .unwrap();
         assert_eq!(status.mode, TrafficMode::Direct);
         assert!(status.has_api_key);
-        let config = load(directory.path()).unwrap();
-        assert_eq!(
-            api_key(directory.path(), &config).unwrap().as_deref(),
-            Some("local-test-secret")
-        );
-        assert!(
-            !std::fs::read_to_string(directory.path().join("traffic.json"))
-                .unwrap()
-                .contains("local-test-secret")
-        );
-        save_api_key(directory.path(), "replacement-secret", |_| {
-            panic!("Local keys do not require a system keyring")
+        assert_eq!(stored_key.as_deref(), Some("local-test-secret"));
+        save_api_key(directory.path(), "replacement-secret", |key| {
+            stored_key = Some(key.to_owned());
+            Ok(())
         })
         .unwrap();
-        let config = load(directory.path()).unwrap();
-        assert_eq!(
-            api_key(directory.path(), &config).unwrap().as_deref(),
-            Some("replacement-secret")
-        );
+        assert_eq!(stored_key.as_deref(), Some("replacement-secret"));
         let status = remove_api_key(directory.path(), || {
-            panic!("Local keys do not require a system keyring")
+            stored_key = None;
+            Ok(())
         })
         .unwrap();
         assert_eq!(status.mode, TrafficMode::Middleware);
         assert!(!status.has_api_key);
-        assert!(load(directory.path()).unwrap().encrypted_api_key.is_none());
+        assert_eq!(stored_key, None);
         assert_eq!(
             std::fs::read_to_string(directory.path().join("traffic.json")).unwrap(),
             r#"{"mode":"middleware","hasApiKey":false}"#
@@ -344,7 +314,16 @@ mod tests {
             std::fs::read(directory.path().join("traffic.json")).unwrap(),
             original
         );
-        assert!(load(directory.path()).unwrap().encrypted_api_key.is_none());
+    }
+
+    #[test]
+    fn does_not_persist_an_api_key_when_system_storage_fails() {
+        let directory = tempfile::tempdir().unwrap();
+        assert!(save_api_key(directory.path(), "local-test-secret", |_| {
+            Err("Secure storage is unavailable.".to_owned())
+        })
+        .is_err());
+        assert!(!directory.path().join("traffic.json").exists());
     }
 
     #[test]
